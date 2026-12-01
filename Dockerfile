@@ -8,7 +8,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
-COPY db.js server.js ./
+COPY db.js server.js task-utils.js ./
 COPY public ./public
 
 ENV HOST=0.0.0.0 \

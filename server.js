@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { ensureBackupDirectory, nextExecution, buildSchedulePlan } = require('./task-utils');
 
 const ROOT = __dirname;
 
@@ -35,6 +36,7 @@ if (!fs.existsSync(LOG_FILE)) fs.writeFileSync(LOG_FILE, '[]', 'utf8');
 
 let tasks = [];
 let runs = [];
+let rebalancing = false;
 const save = () => database.saveTasks(tasks);
 const saveRuns = () => database.saveRuns(runs);
 const now = () => new Date().toISOString();
@@ -43,7 +45,7 @@ const safeName = (value) => String(value || 'backup').replace(/[^a-zA-Z0-9_-]+/g
 
 function publicTask(task) {
   const { password, ...rest } = task;
-  return { ...rest, hasPassword: Boolean(password) };
+  return { ...rest, hasPassword: Boolean(password), nextRunAt: timers.get(task.id)?.nextRunAt || null };
 }
 function isRestoreRun(run) { return run.operation === 'restore' || (!run.operation && /恢复|还原/.test(run.message || '')); }
 
@@ -63,9 +65,10 @@ function validate(input, old = {}) {
   if (!['interval', 'daily'].includes(t.scheduleType)) throw new Error('调度类型不正确');
   if (t.scheduleType === 'interval' && (!Number.isFinite(Number(t.intervalMinutes)) || Number(t.intervalMinutes) < 1)) throw new Error('间隔分钟数必须大于等于 1');
   if (t.scheduleType === 'daily' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(t.dailyTime || '')) throw new Error('每日时间格式应为 HH:mm');
-  const retentionDays = Number(t.retentionDays ?? 0);
+  const retentionDays = Number(t.retentionDays ?? 7);
   if (!Number.isInteger(retentionDays) || retentionDays < 0 || retentionDays > 36500) throw new Error('备份保留天数必须是 0 到 36500 的整数');
   t.retentionDays = retentionDays;
+  t.backupDir = ensureBackupDirectory(t.backupDir);
   return t;
 }
 
@@ -97,19 +100,24 @@ function cleanupExpiredBackups(task, currentFile) {
 function schedule(task) {
   clearSchedule(task.id);
   if (!task.enabled) return;
-  if (task.scheduleType === 'interval') {
-    const timer = setInterval(() => runBackup(task), Math.max(1, Number(task.intervalMinutes)) * 60 * 1000);
-    timers.set(task.id, timer);
-  } else {
-    const timer = setInterval(() => {
-      const d = new Date();
-      const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-      if (hhmm === task.dailyTime) runBackup(task);
-    }, 60 * 1000);
-    timers.set(task.id, timer);
-  }
+  const fallbackAnchor = Date.now();
+  const arm = () => {
+    if (!task.enabled) return;
+    const at = nextExecution(task, Date.now(), fallbackAnchor);
+    const wake = () => {
+      const remaining = at - Date.now();
+      if (remaining > 0) {
+        timers.set(task.id, { timer: setTimeout(wake, Math.min(remaining, 2_147_483_647)), nextRunAt: new Date(at).toISOString() });
+        return;
+      }
+      runBackup(task).catch(error => console.error(`Scheduled backup failed: ${error.message}`));
+      arm();
+    };
+    timers.set(task.id, { timer: setTimeout(wake, Math.min(Math.max(1, at - Date.now()), 2_147_483_647)), nextRunAt: new Date(at).toISOString() });
+  };
+  arm();
 }
-function clearSchedule(taskId) { if (timers.has(taskId)) { clearInterval(timers.get(taskId)); timers.delete(taskId); } }
+function clearSchedule(taskId) { if (timers.has(taskId)) { clearTimeout(timers.get(taskId).timer); timers.delete(taskId); } }
 
 async function runBackup(task) {
   if (task.running || task.restoring) return Promise.resolve({ status: 'skipped', message: '任务仍在运行中' });
@@ -117,9 +125,12 @@ async function runBackup(task) {
   task.running = true; await save();
   const ext = task.dbType === 'mysql' ? 'sql' : 'dump';
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const file = path.join(task.backupDir, `${safeName(task.name)}_${stamp}.${ext}`);
-  try { fs.mkdirSync(task.backupDir, { recursive: true }); } catch (e) {
-    task.running = false; const message = `创建备份目录失败：${e.message}`; return writeRun(task, 'failed', message, '', message, startedAt);
+  let file;
+  try {
+    task.backupDir = ensureBackupDirectory(task.backupDir);
+    file = path.join(task.backupDir, `${safeName(task.name)}_${stamp}.${ext}`);
+  } catch (e) {
+    task.running = false; const message = e.message; return writeRun(task, 'failed', message, '', message, startedAt);
   }
   const args = task.dbType === 'mysql'
     ? ['--host', task.host, '--port', String(task.port || 3306), '--user', task.username, '--single-transaction', '--routines', '--events', task.database]
@@ -234,7 +245,34 @@ const server = http.createServer(async (req, res) => {
       const result = await testDatabaseConnection(input, input.password || existing?.password || '');
       return send(res, 200, result);
     }
-    if (url.pathname === '/api/state' && req.method === 'GET') return send(res, 200, { tasks: tasks.map(publicTask), runs, stats: { total: tasks.length, enabled: tasks.filter(t => t.enabled).length, success: runs.filter(r => r.status === 'success' && !isRestoreRun(r)).length, failed: runs.filter(r => r.status === 'failed').length } });
+    if (url.pathname === '/api/state' && req.method === 'GET') return send(res, 200, { tasks: tasks.map(publicTask), runs, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, stats: { total: tasks.length, enabled: tasks.filter(t => t.enabled).length, success: runs.filter(r => r.status === 'success' && !isRestoreRun(r)).length, failed: runs.filter(r => r.status === 'failed').length } });
+    if (rebalancing && url.pathname.startsWith('/api/tasks') && req.method !== 'GET') return send(res, 409, { error: '正在保存重排计划，请稍后再试' });
+    if (url.pathname === '/api/tasks/rebalance' && req.method === 'POST') {
+      const input = await parseBody(req);
+      if (rebalancing) return send(res, 409, { error: '正在保存重排计划，请稍后再试' });
+      if (!tasks.length) return send(res, 400, { error: '暂无可重排的任务' });
+      const fingerprint = crypto.createHash('sha256').update(JSON.stringify({ startTime: input.startTime || '00:00', endTime: input.endTime || '08:00', tasks: tasks.map(task => [task.id, task.scheduleType, task.dailyTime, task.intervalMinutes, task.intervalAnchorAt, task.enabled]) })).digest('hex');
+      const plan = buildSchedulePlan(tasks, input);
+      const result = { plan, fingerprint, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+      if (input.apply !== true) return send(res, 200, result);
+      if (input.fingerprint !== fingerprint) return send(res, 409, { error: '任务或时间配置已有变化，请重新预览后应用' });
+      if (tasks.some(task => task.running || task.restoring)) return send(res, 409, { error: '有任务正在备份或恢复，请执行结束后重排' });
+      rebalancing = true;
+      tasks.forEach(task => clearSchedule(task.id));
+      try {
+        const changes = new Map(plan.map(item => [item.id, item]));
+        const updated = tasks.map(task => {
+          const item = changes.get(task.id);
+          return task.scheduleType === 'daily' ? { ...task, dailyTime: item.dailyTime } : { ...task, intervalAnchorAt: item.intervalAnchorAt };
+        });
+        await database.saveTasks(updated);
+        tasks = updated;
+      } finally {
+        tasks.forEach(schedule);
+        rebalancing = false;
+      }
+      return send(res, 200, { ...result, applied: true });
+    }
     if (url.pathname === '/api/backups' && req.method === 'GET') {
       const page = Math.max(1, Math.floor(Number(url.searchParams.get('page')) || 1));
       const pageSize = Math.min(100, Math.max(1, Math.floor(Number(url.searchParams.get('pageSize')) || 20)));
@@ -306,13 +344,14 @@ const server = http.createServer(async (req, res) => {
       const stream = fs.createReadStream(file); stream.on('error', () => res.destroy()); stream.pipe(res); return;
     }
     if (url.pathname === '/api/tasks' && req.method === 'POST') { const input = await parseBody(req); const task = validate(input); task.id = id(); task.createdAt = now(); task.enabled = input.enabled !== false; task.password = input.password || ''; task.running = false; tasks.unshift(task); await save(); schedule(task); return send(res, 201, publicTask(task)); }
-    const match = url.pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(run|toggle))?$/);
+    const match = url.pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(run|toggle|password))?$/);
     if (match) {
       const task = tasks.find(t => t.id === match[1]); if (!task) return send(res, 404, { error: '任务不存在' });
+      if (match[2] === 'password' && req.method === 'POST') return send(res, 200, { password: task.password || '' });
       if (match[2] === 'run' && req.method === 'POST') return send(res, 200, await runBackup(task));
       if (task.restoring && req.method !== 'GET') return send(res, 409, { error: '任务正在恢复，暂不能修改' });
       if (match[2] === 'toggle' && req.method === 'POST') { task.enabled = !task.enabled; await save(); schedule(task); return send(res, 200, publicTask(task)); }
-      if (!match[2] && req.method === 'PUT') { const input = await parseBody(req); validate(input, task); Object.assign(task, input); if (input.password === undefined) task.password = task.password || ''; await save(); schedule(task); return send(res, 200, publicTask(task)); }
+      if (!match[2] && req.method === 'PUT') { const input = await parseBody(req); const updated = validate(input, task); Object.assign(task, updated); if (input.password === undefined) task.password = task.password || ''; await save(); schedule(task); return send(res, 200, publicTask(task)); }
       if (!match[2] && req.method === 'DELETE') { clearSchedule(task.id); tasks = tasks.filter(t => t.id !== task.id); await save(); return send(res, 200, { ok: true }); }
     }
     if (req.method === 'GET') { const file = url.pathname === '/' ? path.join(PUBLIC_DIR, 'index.html') : path.join(PUBLIC_DIR, url.pathname); if (!file.startsWith(PUBLIC_DIR) || !fs.existsSync(file)) return send(res, 404, 'Not found', 'text/plain; charset=utf-8'); const ext = path.extname(file); const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8' }; return send(res, 200, fs.readFileSync(file), types[ext] || 'application/octet-stream'); }
@@ -330,7 +369,9 @@ async function start() {
   server.listen(PORT, HOST, () => console.log(`DB Backup Web running at http://${HOST}:${PORT}`));
 }
 
-start().catch(async error => {
+module.exports = { server, start };
+
+if (require.main === module) start().catch(async error => {
   console.error(`Unable to start: ${error.message}`);
   await database.close().catch(() => {});
   process.exitCode = 1;
