@@ -13,3 +13,4 @@ services:
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - ./backups:/backups
+      - ./backups:/opt/backups/db-backup-web

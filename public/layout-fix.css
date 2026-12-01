@@ -1,0 +1,49 @@
+main {
+  min-width: 0;
+}
+
+.task-list {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.task {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.task .actions {
+  flex-shrink: 0;
+}
+
+.task-details > span {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.panel-head {
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.toast {
+  max-width: min(640px, calc(100vw - 32px));
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
+.task-backup-dir {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.task-backup-dir code {
+  max-width: 100%;
+  color: #36506f;
+  overflow-wrap: anywhere;
+}
